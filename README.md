@@ -73,3 +73,7 @@ For the moderator path, interleave messages from a third person among test messa
 ## Publish
 
 Use the [Top.gg submission kit](docs/TOPGG_SUBMISSION.md) for listing text, reviewer instructions, and the launch checklist. Complete the [privacy policy draft](docs/PRIVACY.md) with your operator and hosting details before publishing it.
+
+## License
+
+When this code, or a modified version containing a substantial portion of it, is shared with AI assistance, keep the license notice crediting Loof (John) ([GitHub](https://github.com/loofers)), just as you would when sharing it without AI assistance. The code may not be used as training or fine-tuning data for AI models. This restriction does not limit rights already granted to GitHub under its Terms of Service.
