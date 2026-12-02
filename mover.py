@@ -1,7 +1,8 @@
-"""Copy a voted message range into a private Discord thread before removing it."""
+"""Copy an approved message range into a private Discord thread before removing it."""
 
 import logging
 from collections.abc import Sequence
+from datetime import timedelta
 
 import aiohttp
 import discord
@@ -24,6 +25,9 @@ REQUIRED_BOT_PERMISSIONS = {
 
 # Discord caps the whole upload request at 25 MiB. Leave room for the multipart body.
 MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
+MAX_MOVE_MESSAGES = 100
+BULK_DELETE_WINDOW = timedelta(days=14)
+MAX_MODERATOR_NOTE_LENGTH = 500
 
 
 class MoveRejected(ValueError):
@@ -73,11 +77,39 @@ async def unchanged_messages(
         try:
             current = await channel.fetch_message(original.id)
         except discord.NotFound as exc:
-            raise MoveRejected("A selected message was deleted. Start a new vote for the remaining messages.") from exc
+            raise MoveRejected("A selected message was deleted. Review the range and try again.") from exc
         if _version(current) != _version(original) or unsupported_reason(current):
-            raise MoveRejected("A selected message changed. Start a new vote to review the current range.")
+            raise MoveRejected("A selected message changed. Review the range and try again.")
         checked.append(current)
     return checked
+
+
+def _require_bulk_deletable(messages: Sequence[discord.Message]) -> None:
+    cutoff = discord.utils.utcnow() - BULK_DELETE_WINDOW
+    if any(message.created_at <= cutoff for message in messages):
+        raise MoveRejected("Discord can bulk delete only messages under 14 days old. Choose a newer range.")
+
+
+async def _fresh_source(channel: discord.TextChannel) -> discord.TextChannel:
+    parent = await channel.guild.fetch_channel(channel.id)
+    if not isinstance(parent, discord.TextChannel) or parent.type != discord.ChannelType.text:
+        raise MoveRejected("The original channel is no longer a server text channel.")
+    return parent
+
+
+async def _require_moderator(channel: discord.TextChannel, moderator_id: int) -> None:
+    try:
+        moderator = await channel.guild.fetch_member(moderator_id)
+    except discord.NotFound as exc:
+        raise MoveRejected("The moderator is no longer in the server.") from exc
+    permissions = channel.permissions_for(moderator)
+    if not (
+        permissions.view_channel
+        and permissions.read_message_history
+        and permissions.manage_messages
+        and permissions.manage_threads
+    ):
+        raise MoveRejected("The moderator needs View Channel, Read Message History, Manage Messages and Manage Threads.")
 
 
 async def _participants(channel: discord.TextChannel, messages: Sequence[discord.Message]) -> list[discord.Member]:
@@ -148,24 +180,40 @@ def _is_private_thread(thread: discord.Thread | discord.abc.GuildChannel, parent
 
 
 async def move_to_thread(
-    channel: discord.TextChannel, messages: Sequence[discord.Message], vote_id: int
+    channel: discord.TextChannel,
+    messages: Sequence[discord.Message],
+    vote_id: int,
+    *,
+    moderator_id: int | None = None,
+    moderator_note: str | None = None,
 ) -> str:
     if (
-        not 2 <= len(messages) <= 100
+        not 2 <= len(messages) <= MAX_MOVE_MESSAGES
         or len({message.id for message in messages}) != len(messages)
         or any(message.channel.id != channel.id for message in messages)
+        or len({message.author.id for message in messages}) < 2
     ):
         raise MoveRejected("The selected message range is invalid.")
 
     reason = f"Approved Take Chat Private vote {vote_id}"
+    note = None
+    if moderator_id is not None:
+        note = (moderator_note or "").strip()
+        if not 1 <= len(note) <= MAX_MODERATOR_NOTE_LENGTH:
+            raise MoveRejected(f"Write a moderator note between 1 and {MAX_MODERATOR_NOTE_LENGTH} characters.")
+        reason = f"Take Chat Private moderator move {vote_id} by user {moderator_id}"
+    elif moderator_note is not None:
+        raise MoveRejected("Only a moderator move can include a moderator note.")
+
     thread = None
+    notice = None
     inviting = False
     deleting = False
     try:
-        parent = await channel.guild.fetch_channel(channel.id)
-        if not isinstance(parent, discord.TextChannel) or parent.type != discord.ChannelType.text:
-            raise MoveRejected("The original channel is no longer a server text channel.")
-        channel = parent
+        _require_bulk_deletable(messages)
+        channel = await _fresh_source(channel)
+        if moderator_id is not None:
+            await _require_moderator(channel, moderator_id)
         originals = await unchanged_messages(channel, messages)
         participants = await _participants(channel, originals)
         vote_time = discord.utils.snowflake_time(vote_id)
@@ -179,7 +227,18 @@ async def move_to_thread(
         if not _is_private_thread(thread, channel.id):
             raise MoveRejected("Discord did not confirm a private thread with restricted invitations.")
 
+        if note is not None:
+            notice = await thread.send(
+                embed=discord.Embed(
+                    title="Moderator notice",
+                    description=f"<@{moderator_id}> asked that this conversation continue here.\n\n{note}",
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+                silent=True,
+            )
         copies = await _copy_messages(thread, originals)
+        if moderator_id is not None:
+            await _require_moderator(await _fresh_source(channel), moderator_id)
         # An invite can succeed even if the response is lost. From this point on,
         # the thread may contain new participant posts, so never delete it for cleanup.
         inviting = True
@@ -196,7 +255,18 @@ async def move_to_thread(
             except discord.NotFound as exc:
                 raise MoveRejected("A copied message disappeared before the move finished.") from exc
             _confirm_copy(copy, original, thread.id)
+        if notice is not None:
+            try:
+                saved_notice = await thread.fetch_message(notice.id)
+            except discord.NotFound as exc:
+                raise MoveRejected("The moderator notice disappeared before the move finished.") from exc
+            if saved_notice.flags.suppress_embeds:
+                raise MoveRejected("The moderator notice was hidden before the move finished.")
         originals = await unchanged_messages(channel, originals)
+        if moderator_id is not None:
+            channel = await _fresh_source(channel)
+            await _require_moderator(channel, moderator_id)
+        _require_bulk_deletable(originals)
         deleting = True
         await channel.delete_messages(originals, reason=reason)
     except (MoveRejected, *API_ERRORS) as exc:
@@ -208,7 +278,7 @@ async def move_to_thread(
             return f"{error} The bot left the originals in place. Check the [private thread]({thread.jump_url}) for copies."
         if thread is not None:
             try:
-                await thread.delete(reason=f"Remove unused staging thread for vote {vote_id}")
+                await thread.delete(reason=f"Remove unused staging thread for move {vote_id}")
             except API_ERRORS as cleanup_error:
                 log.warning("Could not remove staging thread %s (%s)", thread.id, type(cleanup_error).__name__)
                 return f"{error} The bot left the originals in place. A moderator can check the leftover staging thread."

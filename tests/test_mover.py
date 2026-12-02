@@ -82,7 +82,8 @@ class DiscordConversation:
         return self.originals[message_id]
 
     async def send(self, **kwargs):
-        self.events.append(("copy", kwargs["embed"].description))
+        kind = "copy" if "files" in kwargs else "notice"
+        self.events.append((kind, kwargs["embed"].description))
         files = kwargs.get("files", [])
         attachments = [SimpleNamespace(filename=file.filename, size=len(file.fp.getvalue())) for file in files]
         copy = SimpleNamespace(
@@ -121,6 +122,7 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.chat.events[max(invite_positions) + 1:-1]), {("read", id_) for id_ in expected_ids})
         self.assertEqual(self.chat.events[-1], ("delete", expected_ids))
         self.assertIn(self.chat.thread.jump_url, result)
+
 
         private_thread = self.chat.channel.create_thread.await_args.kwargs
         self.assertEqual(private_thread["type"], discord.ChannelType.private_thread)
@@ -217,3 +219,75 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         self.chat.channel.delete_messages.assert_awaited_once()
         self.chat.thread.delete.assert_not_awaited()
         self.assertIn(self.chat.thread.jump_url, result)
+
+
+class ModeratorMoveTests(unittest.IsolatedAsyncioTestCase):
+    moderator_id = 60
+    note = "Please continue this discussion here. @everyone <@2>"
+
+    def setUp(self):
+        self.chat = DiscordConversation()
+
+    async def move(self):
+        return await move_to_thread(
+            self.chat.channel,
+            self.chat.messages,
+            vote_id=9876,
+            moderator_id=self.moderator_id,
+            moderator_note=self.note,
+        )
+
+    async def test_reason_is_private_and_only_authors_are_invited(self):
+        result = await self.move()
+
+        actions = [event[0] for event in self.chat.events]
+        self.assertLess(actions.index("notice"), actions.index("invite"))
+        self.assertLess(actions.index("invite"), actions.index("delete"))
+        self.assertEqual([payload for action, payload in self.chat.events if action == "invite"], [1, 2])
+        self.chat.channel.send.assert_not_called()
+        self.assertNotIn(self.note, result)
+        self.assertNotIn(self.note, self.chat.channel.delete_messages.await_args.kwargs["reason"])
+        self.assertIn(self.chat.thread.jump_url, result)
+
+        notice = next(call.kwargs for call in self.chat.thread.send.await_args_list if "files" not in call.kwargs)
+        self.assertIn(self.note, notice["embed"].description)
+        self.assertIn(str(self.moderator_id), notice["embed"].description)
+        self.assertEqual(notice["allowed_mentions"].to_dict()["parse"], [])
+
+    async def test_reason_post_failure_stops_the_move_before_invitations_or_deletion(self):
+        async def send(**kwargs):
+            if "files" not in kwargs:
+                raise http_error(403)
+            return await self.chat.send(**kwargs)
+
+        self.chat.thread.send.side_effect = send
+        with self.assertLogs("mover", level="WARNING"):
+            await self.move()
+
+        self.chat.thread.add_user.assert_not_awaited()
+        self.chat.channel.delete_messages.assert_not_awaited()
+
+    async def test_moderator_permissions_revoked_after_invites_keeps_originals(self):
+        def permissions_for(member):
+            if member.id == self.moderator_id and ("invite", 2) in self.chat.events:
+                return discord.Permissions(view_channel=True, read_message_history=True, manage_messages=True)
+            return discord.Permissions.all()
+
+        self.chat.channel.permissions_for.side_effect = permissions_for
+        with self.assertLogs("mover", level="WARNING"):
+            await self.move()
+
+        self.chat.channel.create_thread.assert_awaited_once()
+        self.chat.channel.delete_messages.assert_not_awaited()
+        self.chat.thread.delete.assert_not_awaited()
+
+    async def test_expired_message_prevents_any_copy(self):
+        created_at = discord.utils.utcnow() - timedelta(days=14, minutes=1)
+        old = self.chat.message(discord.utils.time_snowflake(created_at), 1, "Old message")
+        self.chat.messages[0] = old
+        self.chat.originals[old.id] = old
+        with self.assertLogs("mover", level="WARNING"):
+            await self.move()
+
+        self.chat.channel.create_thread.assert_not_awaited()
+        self.chat.channel.delete_messages.assert_not_awaited()

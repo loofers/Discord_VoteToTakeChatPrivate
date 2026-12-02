@@ -4,10 +4,12 @@ import os
 from collections.abc import Sequence
 from contextlib import suppress
 from datetime import timedelta
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
 
+from admin import move_chat
 from mover import (
     API_ERRORS,
     REQUIRED_BOT_PERMISSIONS,
@@ -332,14 +334,43 @@ async def propose(interaction: discord.Interaction, first: discord.Message) -> N
     )
 
 
+@app_commands.command(name="help", description="Learn how to vote or move a chat into a private thread.")
+@app_commands.guild_only()
+async def help_command(interaction: discord.Interaction) -> None:
+    content = (
+        "**Vote to move a chat**\n"
+        "Right-click the first recent message → **Apps → Take Chat Private**. "
+        "Choose the last message, review the range, and start the vote. "
+        "A majority of the authors in the range must approve within 90 seconds.\n\n"
+        "**Move a discussion as a moderator**\n"
+        "With **Manage Messages** and **Manage Threads**, run **/move-chat** in the source channel. "
+        "Supply two message links, select at least two participants, and confirm the preview. "
+        "The reason is posted inside the private thread.\n\n"
+        "**Setup**\n"
+        "The bot needs these permissions in the source channel: "
+        f"{', '.join(REQUIRED_BOT_PERMISSIONS.values())}. "
+        "Participants need to view the channel, read its history, and send messages in threads."
+    )
+    privacy_url = getattr(interaction.client, "privacy_url", None)
+    if privacy_url:
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Privacy policy", url=privacy_url))
+        await interaction.response.send_message(content, view=view, ephemeral=True, allowed_mentions=NO_MENTIONS)
+    else:
+        await interaction.response.send_message(content, ephemeral=True, allowed_mentions=NO_MENTIONS)
+
+
 class PrivateThreadBot(discord.Client):
-    def __init__(self, guild_id: int | None = None):
+    def __init__(self, guild_id: int | None = None, privacy_url: str | None = None):
         intents = discord.Intents(guilds=True, message_content=True)
         super().__init__(intents=intents, allowed_mentions=NO_MENTIONS, max_messages=None)
         self.guild_id = guild_id
+        self.privacy_url = privacy_url
         self.active_channels: set[int] = set()
         self.tree = app_commands.CommandTree(self)
         self.tree.add_command(propose)
+        self.tree.add_command(help_command)
+        self.tree.add_command(move_chat)
 
     async def setup_hook(self) -> None:
         if self.guild_id is None:
@@ -359,10 +390,27 @@ def main() -> None:
     if not token:
         raise SystemExit("Set DISCORD_TOKEN to your Discord application’s bot token.")
     guild_id = os.environ.get("DISCORD_GUILD_ID")
+    privacy_url = os.environ.get("DISCORD_PRIVACY_URL", "").strip() or None
     try:
-        client = PrivateThreadBot(int(guild_id) if guild_id else None)
+        configured_guild = int(guild_id) if guild_id else None
     except ValueError:
         raise SystemExit("DISCORD_GUILD_ID must be a server ID.") from None
+    if privacy_url:
+        try:
+            parsed = urlparse(privacy_url)
+            valid = (
+                parsed.scheme == "https"
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and not any(char.isspace() for char in privacy_url)
+                and len(privacy_url) <= 512
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SystemExit("DISCORD_PRIVACY_URL must be a public HTTPS URL.")
+    client = PrivateThreadBot(configured_guild, privacy_url=privacy_url)
     logging.basicConfig(level=logging.INFO)
     client.run(token, log_handler=None)
 
