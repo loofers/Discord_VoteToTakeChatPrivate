@@ -139,7 +139,7 @@ def _confirm_copy(copy: discord.Message, original: discord.Message, thread_id: i
 
 
 async def _copy_messages(
-    thread: discord.Thread, messages: Sequence[discord.Message]
+    thread: discord.Thread, messages: Sequence[discord.Message], staged: list[discord.Message]
 ) -> dict[int, discord.Message]:
     copies: dict[int, discord.Message] = {}
     for message in messages:
@@ -165,9 +165,24 @@ async def _copy_messages(
             for file in files:
                 file.close()
 
+        if copy.channel.id == thread.id:
+            staged.append(copy)
         _confirm_copy(copy, message, thread.id)
         copies[message.id] = copy
     return copies
+
+
+async def _discard_staged_messages(staged: Sequence[discord.Message]) -> bool:
+    removed = True
+    for message in reversed(staged):
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except API_ERRORS as exc:
+            log.warning("Could not remove staged message %s (%s)", message.id, type(exc).__name__)
+            removed = False
+    return removed
 
 
 def _is_private_thread(thread: discord.Thread | discord.abc.GuildChannel, parent_id: int) -> bool:
@@ -207,7 +222,8 @@ async def move_to_thread(
 
     thread = None
     notice = None
-    inviting = False
+    staged: list[discord.Message] = []
+    destination_verified = False
     deleting = False
     try:
         _require_bulk_deletable(messages)
@@ -236,19 +252,20 @@ async def move_to_thread(
                 allowed_mentions=discord.AllowedMentions.none(),
                 silent=True,
             )
-        copies = await _copy_messages(thread, originals)
+            if notice.channel.id != thread.id:
+                raise MoveRejected("Discord did not confirm the moderator notice in the new thread.")
+            staged.append(notice)
+        copies = await _copy_messages(thread, originals, staged)
         if moderator_id is not None:
             await _require_moderator(await _fresh_source(channel), moderator_id)
-        # An invite can succeed even if the response is lost. From this point on,
-        # the thread may contain new participant posts, so never delete it for cleanup.
-        inviting = True
+        originals = await unchanged_messages(channel, originals)
         for member in participants:
             await thread.add_user(member)
 
         destination = await channel.guild.fetch_channel(thread.id)
         if not _is_private_thread(destination, channel.id):
-            log.warning("Destination privacy changed during move %s (thread %s)", vote_id, thread.id)
-            return "The thread’s privacy or invitation settings changed. The bot left the originals in place."
+            raise MoveRejected("The thread’s privacy or invitation settings changed.")
+        destination_verified = True
         for original in originals:
             try:
                 copy = await thread.fetch_message(copies[original.id].id)
@@ -262,10 +279,16 @@ async def move_to_thread(
                 raise MoveRejected("The moderator notice disappeared before the move finished.") from exc
             if saved_notice.flags.suppress_embeds:
                 raise MoveRejected("The moderator notice was hidden before the move finished.")
-        originals = await unchanged_messages(channel, originals)
+        channel = await _fresh_source(channel)
         if moderator_id is not None:
-            channel = await _fresh_source(channel)
             await _require_moderator(channel, moderator_id)
+        participants = await _participants(channel, originals)
+        for member in participants:
+            try:
+                await thread.fetch_member(member.id)
+            except discord.NotFound as exc:
+                raise MoveRejected("A participant is no longer in the private thread.") from exc
+        originals = await unchanged_messages(channel, originals)
         _require_bulk_deletable(originals)
         deleting = True
         await channel.delete_messages(originals, reason=reason)
@@ -274,14 +297,13 @@ async def move_to_thread(
         log.warning("Move %s interrupted (%s, status=%s)", vote_id, type(exc).__name__, getattr(exc, "status", None))
         if deleting:
             return f"Discord did not confirm removal from this channel. The copies are in the [private thread]({thread.jump_url})."
-        if inviting:
-            return f"{error} The bot left the originals in place. Check the [private thread]({thread.jump_url}) for copies."
-        if thread is not None:
-            try:
-                await thread.delete(reason=f"Remove unused staging thread for move {vote_id}")
-            except API_ERRORS as cleanup_error:
-                log.warning("Could not remove staging thread %s (%s)", thread.id, type(cleanup_error).__name__)
-                return f"{error} The bot left the originals in place. A moderator can check the leftover staging thread."
-        return f"{error} The bot left the originals in place."
+        # People with Manage Threads may have posted even before invitations.
+        removed = await _discard_staged_messages(staged)
+        status = f"{error} The bot left the originals in place."
+        if not removed:
+            status += " A moderator should check the destination thread for remaining bot copies."
+        if destination_verified:
+            status += f" Check the [private thread]({thread.jump_url}) for any replies."
+        return status
 
     return f"Moved {len(originals)} messages to a [private thread]({thread.jump_url})."

@@ -41,7 +41,9 @@ class DiscordConversation:
         self.thread.send = AsyncMock(side_effect=self.send)
         self.copies = {}
         self.thread.fetch_message = AsyncMock(side_effect=self.copies.__getitem__)
+        self.members = set()
         self.thread.add_user = AsyncMock(side_effect=self.add_user)
+        self.thread.fetch_member = AsyncMock(side_effect=self.fetch_thread_member)
         self.thread.delete = AsyncMock()
         now = discord.utils.utcnow()
         first = discord.utils.time_snowflake(now - timedelta(seconds=15))
@@ -93,11 +95,20 @@ class DiscordConversation:
             embeds=[kwargs["embed"]],
             flags=discord.MessageFlags(),
         )
+        copy.delete = AsyncMock(side_effect=lambda: self.copies.pop(copy.id, None))
         self.copies[copy.id] = copy
         return copy
 
     async def add_user(self, member):
         self.events.append(("invite", member.id))
+        self.members.add(member.id)
+
+    async def fetch_thread_member(self, member_id):
+        self.events.append(("verify", member_id))
+        if member_id not in self.members:
+            response = SimpleNamespace(status=404, reason="Not Found")
+            raise discord.NotFound(response, "Unknown Member")
+        return SimpleNamespace(id=member_id)
 
     async def delete_messages(self, messages, **_):
         self.events.append(("delete", tuple(message.id for message in messages)))
@@ -114,12 +125,20 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         result = await self.move()
 
         expected_ids = tuple(message.id for message in self.chat.messages)
+        source_reads = [("read", message_id) for message_id in expected_ids]
         copy_positions = [index for index, (action, _) in enumerate(self.chat.events) if action == "copy"]
         invite_positions = [index for index, (action, _) in enumerate(self.chat.events) if action == "invite"]
         self.assertEqual(len(copy_positions), 2)
         self.assertLess(max(copy_positions), min(invite_positions))
         self.assertEqual({self.chat.events[index][1] for index in invite_positions}, {1, 2})
-        self.assertEqual(set(self.chat.events[max(invite_positions) + 1:-1]), {("read", id_) for id_ in expected_ids})
+        self.assertEqual(
+            self.chat.events[max(copy_positions) + 1:min(invite_positions)],
+            source_reads,
+        )
+        self.assertEqual(
+            self.chat.events[max(invite_positions) + 1:-1],
+            [("verify", 1), ("verify", 2), *source_reads],
+        )
         self.assertEqual(self.chat.events[-1], ("delete", expected_ids))
         self.assertIn(self.chat.thread.jump_url, result)
 
@@ -144,9 +163,27 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         self.chat.channel.create_thread.assert_not_awaited()
         self.chat.channel.delete_messages.assert_not_awaited()
 
-    async def test_edit_after_copy_never_deletes_source_or_invited_thread(self):
+    async def test_edit_during_copy_clears_staged_copies_before_any_invite(self):
+        async def copy_and_edit(**kwargs):
+            receipt = await self.chat.send(**kwargs)
+            last = self.chat.messages[-1]
+            self.chat.originals[last.id] = self.chat.message(last.id, last.author.id, "Edited while moving.")
+            return receipt
+
+        self.chat.thread.send.side_effect = copy_and_edit
+        with self.assertLogs("mover", level="WARNING"):
+            await self.move()
+
+        self.chat.thread.add_user.assert_not_awaited()
+        self.chat.channel.delete_messages.assert_not_awaited()
+        self.assertFalse(self.chat.copies)
+
+    async def test_edit_after_invite_removes_copies_and_preserves_participant_reply(self):
+        reply = SimpleNamespace(id=2000, delete=AsyncMock())
+
         async def invite_and_edit(member):
             await self.chat.add_user(member)
+            self.chat.copies[reply.id] = reply
             last = self.chat.messages[-1]
             self.chat.originals[last.id] = self.chat.message(last.id, last.author.id, "Edited while moving.")
 
@@ -156,7 +193,37 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
 
         self.chat.channel.delete_messages.assert_not_awaited()
         self.chat.thread.delete.assert_not_awaited()
+        self.assertEqual(self.chat.copies, {reply.id: reply})
+        reply.delete.assert_not_awaited()
         self.assertIn(self.chat.thread.jump_url, result)
+
+    async def test_participant_leaves_thread_after_invites(self):
+        async def invite_and_leave(member):
+            await self.chat.add_user(member)
+            if member.id == 2:
+                self.chat.members.discard(1)
+
+        self.chat.thread.add_user.side_effect = invite_and_leave
+        with self.assertLogs("mover", level="WARNING"):
+            result = await self.move()
+
+        self.chat.channel.delete_messages.assert_not_awaited()
+        self.assertFalse(self.chat.copies)
+        self.assertIn("A participant is no longer in the private thread", result)
+
+    async def test_participant_loses_channel_access_after_invites(self):
+        def permissions_for(member):
+            if member.id == 1 and ("invite", 2) in self.chat.events:
+                return discord.Permissions.none()
+            return discord.Permissions.all()
+
+        self.chat.channel.permissions_for.side_effect = permissions_for
+        with self.assertLogs("mover", level="WARNING"):
+            result = await self.move()
+
+        self.chat.channel.delete_messages.assert_not_awaited()
+        self.assertFalse(self.chat.copies)
+        self.assertIn("A participant no longer has permission", result)
 
     async def test_copy_error_keeps_originals_and_does_not_invite_anyone(self):
         self.chat.thread.send.side_effect = http_error()
@@ -188,6 +255,23 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
 
         self.chat.thread.add_user.assert_awaited_once()
         self.chat.channel.delete_messages.assert_not_awaited()
+        self.assertFalse(self.chat.copies)
+
+    async def test_staging_cleanup_keeps_going_after_one_delete_fails(self):
+        async def send(**kwargs):
+            receipt = await self.chat.send(**kwargs)
+            if len(self.chat.copies) == 2:
+                receipt.delete.side_effect = http_error(403)
+            return receipt
+
+        self.chat.thread.send.side_effect = send
+        self.chat.thread.add_user.side_effect = http_error(403)
+        with self.assertLogs("mover", level="WARNING"):
+            result = await self.move()
+
+        self.chat.channel.delete_messages.assert_not_awaited()
+        self.assertEqual(len(self.chat.copies), 1)
+        self.assertIn("check the destination thread for remaining bot copies", result)
 
     async def test_copy_deleted_during_move_keeps_originals(self):
         response = SimpleNamespace(status=404, reason="Not Found")
@@ -218,6 +302,7 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
 
         self.chat.channel.delete_messages.assert_awaited_once()
         self.chat.thread.delete.assert_not_awaited()
+        self.assertEqual(len(self.chat.copies), len(self.chat.messages))
         self.assertIn(self.chat.thread.jump_url, result)
 
 
@@ -280,6 +365,7 @@ class ModeratorMoveTests(unittest.IsolatedAsyncioTestCase):
         self.chat.channel.create_thread.assert_awaited_once()
         self.chat.channel.delete_messages.assert_not_awaited()
         self.chat.thread.delete.assert_not_awaited()
+        self.assertFalse(self.chat.copies)
 
     async def test_expired_message_prevents_any_copy(self):
         created_at = discord.utils.utcnow() - timedelta(days=14, minutes=1)

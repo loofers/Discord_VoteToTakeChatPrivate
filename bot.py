@@ -63,7 +63,7 @@ class VoteView(discord.ui.View):
         self.votes: dict[int, bool] = {}
         self.deadline = discord.utils.utcnow() + timedelta(seconds=VOTE_SECONDS)
         self.finished = asyncio.Event()
-        self.lock = asyncio.Lock()
+        self.tally_lock = asyncio.Lock()
         self.message: discord.Message
 
     @property
@@ -88,25 +88,30 @@ class VoteView(discord.ui.View):
         return discord.Embed(title="Take this chat private?", description=f"{summary}\n\n{status}")
 
     async def record(self, interaction: discord.Interaction, approving: bool) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
         user_id = interaction.user.id
-        async with self.lock:
-            if user_id not in self.voters:
-                reply = "Only authors in the selected range can vote."
-            elif self.finished.is_set() or discord.utils.utcnow() >= self.deadline:
-                reply = "This vote has closed."
-            elif user_id in self.votes:
-                reply = "You already cast your vote."
-            else:
-                self.votes[user_id] = approving
-                remaining = len(self.voters) - len(self.votes)
-                if self.approvals >= self.needed or self.approvals + remaining < self.needed:
-                    self.finished.set()
-                else:
+        recorded = False
+        # Count the ballot before awaiting Discord, including the interaction acknowledgement.
+        if user_id not in self.voters:
+            reply = "Only authors in the selected range can vote."
+        elif self.finished.is_set() or discord.utils.utcnow() >= self.deadline:
+            reply = "This vote has closed."
+        elif user_id in self.votes:
+            reply = "You already cast your vote."
+        else:
+            self.votes[user_id] = approving
+            remaining = len(self.voters) - len(self.votes)
+            if self.approvals >= self.needed or self.approvals + remaining < self.needed:
+                self.finished.set()
+            recorded = True
+            reply = "Vote recorded."
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.followup.send(reply, ephemeral=True)
+        if recorded and not self.finished.is_set():
+            async with self.tally_lock:
+                if not self.finished.is_set():
                     with suppress(*API_ERRORS):
                         await self.message.edit(embed=self.card(), view=self)
-                reply = "Vote recorded."
-        await interaction.followup.send(reply, ephemeral=True)
 
     @discord.ui.button(label="Move to private thread", style=discord.ButtonStyle.primary)
     async def approve(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
@@ -133,22 +138,23 @@ class VoteView(discord.ui.View):
         seconds_left = (self.deadline - discord.utils.utcnow()).total_seconds()
         with suppress(TimeoutError):
             await asyncio.wait_for(self.finished.wait(), timeout=seconds_left)
-        async with self.lock:
-            self.finished.set()
-            self.stop()
-            passed = self.approvals >= self.needed
+        self.finished.set()
+        self.stop()
+        passed = self.approvals >= self.needed
 
-        if not passed:
-            with suppress(*API_ERRORS):
-                await self.message.edit(embed=self.card("Vote closed. The messages stay here."), view=None)
-            return
+        # Wait for any in-flight tally edit so it cannot overwrite the final card.
+        async with self.tally_lock:
+            if not passed:
+                with suppress(*API_ERRORS):
+                    await self.message.edit(embed=self.card("Vote closed. The messages stay here."), view=None)
+                return
 
-        try:
-            await self.message.edit(embed=self.card("Vote passed. Moving the messages…"), view=None)
-        except API_ERRORS:
-            # A removed vote post can no longer authorize a visible move.
-            LOG.warning("Could not close vote %s before the move", self.message.id)
-            return
+            try:
+                await self.message.edit(embed=self.card("Vote passed. Moving the messages…"), view=None)
+            except API_ERRORS:
+                # A removed vote post can no longer authorize a visible move.
+                LOG.warning("Could not close vote %s before the move", self.message.id)
+                return
 
         try:
             status = await move_to_thread(self.channel, self.messages, self.message.id)
@@ -360,6 +366,17 @@ async def help_command(interaction: discord.Interaction) -> None:
         await interaction.response.send_message(content, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
 
+class ServerCommandTree(app_commands.CommandTree["PrivateThreadBot"]):
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        guild_id = self.client.guild_id
+        if guild_id is None or interaction.guild_id == guild_id:
+            return True
+        await interaction.response.send_message(
+            "This bot is configured for a different server.", ephemeral=True
+        )
+        return False
+
+
 class PrivateThreadBot(discord.Client):
     def __init__(self, guild_id: int | None = None, privacy_url: str | None = None):
         intents = discord.Intents(guilds=True, message_content=True)
@@ -367,7 +384,7 @@ class PrivateThreadBot(discord.Client):
         self.guild_id = guild_id
         self.privacy_url = privacy_url
         self.active_channels: set[int] = set()
-        self.tree = app_commands.CommandTree(self)
+        self.tree = ServerCommandTree(self)
         self.tree.add_command(propose)
         self.tree.add_command(help_command)
         self.tree.add_command(move_chat)

@@ -85,6 +85,33 @@ class VoteTests(unittest.IsolatedAsyncioTestCase):
             await vote.run()
         move.assert_not_awaited()
 
+    async def test_slow_tally_edit_does_not_block_deciding_vote(self):
+        vote, _ = self.make_vote(1, 2, 3)
+        tally_started = asyncio.Event()
+        release_tally = asyncio.Event()
+
+        async def edit(**kwargs):
+            if kwargs.get("view") is vote:
+                tally_started.set()
+                await release_tally.wait()
+
+        vote.message.edit.side_effect = edit
+        with patch("bot.move_to_thread", new=AsyncMock(return_value="Moved.")) as move:
+            first = asyncio.create_task(self.cast(vote, 1, True))
+            run = asyncio.create_task(vote.run())
+            try:
+                await asyncio.wait_for(tally_started.wait(), timeout=1)
+                await asyncio.wait_for(self.cast(vote, 2, True), timeout=1)
+                self.assertTrue(vote.finished.is_set())
+                self.assertEqual(vote.votes, {1: True, 2: True})
+            finally:
+                release_tally.set()
+                vote.finished.set()
+                await asyncio.gather(first, run)
+
+        move.assert_awaited_once()
+        self.assertIsNone(vote.message.edit.await_args.kwargs["view"])
+
     async def test_approved_vote_does_not_run_if_vote_post_disappears(self):
         vote, _ = self.make_vote(1, 2)
         await self.cast(vote, 1, True)
@@ -95,6 +122,26 @@ class VoteTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("bot", level="WARNING"), patch("bot.move_to_thread", new=AsyncMock()) as move:
             await vote.run()
         move.assert_not_awaited()
+
+
+class ServerRestrictionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_other_server_cannot_dispatch_registered_commands(self):
+        client = PrivateThreadBot(guild_id=222)
+        self.addAsyncCleanup(client.close)
+        for name, command_type in (("move-chat", 1), ("Take Chat Private", 3)):
+            with self.subTest(command=name):
+                interaction = SimpleNamespace(
+                    guild_id=777,
+                    data={"name": name, "type": command_type},
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                await client.tree._call(interaction)
+
+                self.assertTrue(interaction.command_failed)
+                interaction.response.send_message.assert_awaited_once()
+                self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
+
+        self.assertTrue(await client.tree.interaction_check(SimpleNamespace(guild_id=222)))
 
 
 class RangeTests(unittest.IsolatedAsyncioTestCase):
